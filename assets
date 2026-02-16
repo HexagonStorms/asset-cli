@@ -1,0 +1,662 @@
+#!/usr/bin/env bash
+# assets — Multi-source asset search and download CLI
+# Sources: Pixabay, Unsplash
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
+CACHE_DIR="${HOME}/.cache/asset-cli"
+CACHE_FILE="${CACHE_DIR}/last-search.json"
+ENV_FILE="${SCRIPT_DIR}/.env"
+
+# ── Colors ────────────────────────────────────────────────────────────────────
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+DIM='\033[2m'
+NC='\033[0m'
+
+# ── Setup ─────────────────────────────────────────────────────────────────────
+load_env() {
+  if [[ -f "$ENV_FILE" ]]; then
+    set -a
+    source "$ENV_FILE"
+    set +a
+  fi
+}
+
+check_deps() {
+  local missing=()
+  for cmd in curl jq; do
+    command -v "$cmd" &>/dev/null || missing+=("$cmd")
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo -e "${RED}Missing dependencies: ${missing[*]}${NC}"
+    echo "Install with: brew install ${missing[*]}"
+    exit 1
+  fi
+}
+
+ensure_cache_dir() {
+  mkdir -p "$CACHE_DIR"
+}
+
+# ── Pixabay API ───────────────────────────────────────────────────────────────
+pixabay_search() {
+  local query="$1" media_type="${2:-image}" page="${3:-1}" per_page="${4:-20}" orientation="${5:-}"
+
+  if [[ -z "${PIXABAY_API_KEY:-}" ]]; then
+    return
+  fi
+
+  local endpoint="https://pixabay.com/api/"
+  [[ "$media_type" == "video" ]] && endpoint="https://pixabay.com/api/videos/"
+
+  local args=(
+    --data-urlencode "key=${PIXABAY_API_KEY}"
+    --data-urlencode "q=${query}"
+    --data-urlencode "page=${page}"
+    --data-urlencode "per_page=${per_page}"
+    --data-urlencode "safesearch=true"
+  )
+
+  if [[ -n "$orientation" && "$orientation" != "all" ]]; then
+    args+=(--data-urlencode "orientation=${orientation}")
+  fi
+
+  local response
+  response=$(curl -sf -G "$endpoint" "${args[@]}" 2>/dev/null) || {
+    echo -e "${RED}Pixabay API request failed${NC}" >&2
+    return
+  }
+
+  local total
+  total=$(echo "$response" | jq '.totalHits // 0')
+
+  if [[ "$media_type" == "video" ]]; then
+    echo "$response" | jq --arg total "$total" '[
+      .hits[] | {
+        source: "pixabay",
+        id: (.id | tostring),
+        type: "video",
+        width: (.videos.large.width // .videos.medium.width // 0),
+        height: (.videos.large.height // .videos.medium.height // 0),
+        tags: .tags,
+        preview: (.videos.tiny.url // ""),
+        download_small: (.videos.small.url // ""),
+        download_medium: (.videos.medium.url // ""),
+        download_large: (.videos.large.url // ""),
+        user: .user,
+        page_url: .pageURL
+      }
+    ] | { total: ($total | tonumber), results: . }'
+  else
+    echo "$response" | jq --arg total "$total" '[
+      .hits[] | {
+        source: "pixabay",
+        id: (.id | tostring),
+        type: (.type // "photo"),
+        width: .imageWidth,
+        height: .imageHeight,
+        tags: .tags,
+        preview: .previewURL,
+        download_small: .webformatURL,
+        download_medium: .webformatURL,
+        download_large: .largeImageURL,
+        user: .user,
+        page_url: .pageURL
+      }
+    ] | { total: ($total | tonumber), results: . }'
+  fi
+}
+
+unsplash_search() {
+  local query="$1" page="${2:-1}" per_page="${3:-20}" orientation="${4:-}"
+
+  if [[ -z "${UNSPLASH_ACCESS_KEY:-}" ]]; then
+    return
+  fi
+
+  local args=(
+    -H "Authorization: Client-ID ${UNSPLASH_ACCESS_KEY}"
+    --data-urlencode "query=${query}"
+    --data-urlencode "page=${page}"
+    --data-urlencode "per_page=${per_page}"
+  )
+
+  if [[ -n "$orientation" && "$orientation" != "all" ]]; then
+    args+=(--data-urlencode "orientation=${orientation}")
+  fi
+
+  local response
+  response=$(curl -sf -G "https://api.unsplash.com/search/photos" "${args[@]}" 2>/dev/null) || {
+    echo -e "${RED}Unsplash API request failed${NC}" >&2
+    return
+  }
+
+  local total
+  total=$(echo "$response" | jq '.total // 0')
+
+  echo "$response" | jq --arg total "$total" '[
+    .results[] | {
+      source: "unsplash",
+      id: .id,
+      type: "photo",
+      width: .width,
+      height: .height,
+      tags: ([.tags[]?.title] | join(", ")),
+      preview: .urls.small,
+      download_small: .urls.small,
+      download_medium: .urls.regular,
+      download_large: .urls.full,
+      user: .user.name,
+      page_url: .links.html,
+      download_trigger: .links.download_location
+    }
+  ] | { total: ($total | tonumber), results: . }'
+}
+
+# ── Display ───────────────────────────────────────────────────────────────────
+display_results() {
+  local json="$1"
+  local count
+  count=$(echo "$json" | jq '.results | length')
+
+  if [[ "$count" -eq 0 ]]; then
+    echo -e "${DIM}  No results.${NC}"
+    return
+  fi
+
+  printf "  ${BOLD}%-4s %-9s %-12s %-7s %-12s %-8s %s${NC}\n" \
+    "#" "Source" "ID" "Type" "Size" "User" "Tags"
+  printf "  ${DIM}%-4s %-9s %-12s %-7s %-12s %-8s %s${NC}\n" \
+    "---" "-------" "----------" "-----" "----------" "------" "----"
+
+  echo "$json" | jq -r '.results[] | [.num, .source, .id, .type, "\(.width)x\(.height)", .user, .tags] | @tsv' | \
+    while IFS=$'\t' read -r num source id type dims user tags; do
+      local src_color="$YELLOW"
+      [[ "$source" == "unsplash" ]] && src_color="$BLUE"
+
+      # Truncate tags for display
+      [[ ${#tags} -gt 45 ]] && tags="${tags:0:42}..."
+      [[ ${#user} -gt 8 ]] && user="${user:0:8}"
+
+      printf "  ${DIM}%-4s${NC} ${src_color}%-9s${NC} %-12s %-7s %-12s %-8s ${DIM}%s${NC}\n" \
+        "$num" "$source" "$id" "$type" "$dims" "$user" "$tags"
+    done
+}
+
+# ── Commands ──────────────────────────────────────────────────────────────────
+cmd_search() {
+  local query="" source="all" media_type="photo" page=1 per_page=10 orientation=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --source|-s)   source="$2"; shift 2 ;;
+      --type|-t)     media_type="$2"; shift 2 ;;
+      --page|-p)     page="$2"; shift 2 ;;
+      --per-page|-n) per_page="$2"; shift 2 ;;
+      --orientation) orientation="$2"; shift 2 ;;
+      --video)       media_type="video"; shift ;;
+      --landscape)   orientation="horizontal"; shift ;;
+      --portrait)    orientation="vertical"; shift ;;
+      --help|-h)     cmd_search_help; return ;;
+      -*)            echo -e "${RED}Unknown option: $1${NC}"; cmd_search_help; return 1 ;;
+      *)             query="${query:+$query }$1"; shift ;;
+    esac
+  done
+
+  if [[ -z "$query" ]]; then
+    echo -e "${RED}Usage: assets search <query> [options]${NC}"
+    cmd_search_help
+    return 1
+  fi
+
+  echo -e "${BOLD}Searching: ${CYAN}${query}${NC}"
+  echo
+
+  local all_results='[]'
+  local total_hits=0
+  local sources_searched=0
+
+  # Search Pixabay
+  if [[ "$source" == "all" || "$source" == "pixabay" ]]; then
+    if [[ -n "${PIXABAY_API_KEY:-}" ]]; then
+      local px_data
+      px_data=$(pixabay_search "$query" "$media_type" "$page" "$per_page" "$orientation")
+      if [[ -n "$px_data" ]]; then
+        local px_total
+        px_total=$(echo "$px_data" | jq '.total')
+        total_hits=$((total_hits + px_total))
+        all_results=$(echo "$all_results" "$px_data" | jq -s '.[0] + .[1].results')
+        echo -e "  ${GREEN}Pixabay:${NC} ${px_total} total matches"
+        sources_searched=$((sources_searched + 1))
+      fi
+    else
+      [[ "$source" == "pixabay" ]] && echo -e "  ${DIM}Pixabay: No API key (set PIXABAY_API_KEY in .env)${NC}"
+    fi
+  fi
+
+  # Search Unsplash
+  if [[ "$source" == "all" || "$source" == "unsplash" ]]; then
+    if [[ -n "${UNSPLASH_ACCESS_KEY:-}" ]]; then
+      # Unsplash doesn't support video search
+      if [[ "$media_type" != "video" ]]; then
+        local un_orientation="$orientation"
+        # Unsplash uses different orientation names
+        [[ "$un_orientation" == "horizontal" ]] && un_orientation="landscape"
+        [[ "$un_orientation" == "vertical" ]] && un_orientation="portrait"
+
+        local un_data
+        un_data=$(unsplash_search "$query" "$page" "$per_page" "$un_orientation")
+        if [[ -n "$un_data" ]]; then
+          local un_total
+          un_total=$(echo "$un_data" | jq '.total')
+          total_hits=$((total_hits + un_total))
+          all_results=$(echo "$all_results" "$un_data" | jq -s '.[0] + .[1].results')
+          echo -e "  ${BLUE}Unsplash:${NC} ${un_total} total matches"
+          sources_searched=$((sources_searched + 1))
+        fi
+      else
+        echo -e "  ${DIM}Unsplash: Video search not supported${NC}"
+      fi
+    else
+      [[ "$source" == "unsplash" ]] && echo -e "  ${DIM}Unsplash: No API key (set UNSPLASH_ACCESS_KEY in .env)${NC}"
+    fi
+  fi
+
+  if [[ "$sources_searched" -eq 0 ]]; then
+    echo -e "\n${RED}No API keys configured. Add keys to: ${ENV_FILE}${NC}"
+    return 1
+  fi
+
+  # Add numbering
+  all_results=$(echo "$all_results" | jq '[to_entries[] | .value + {num: (.key + 1)}]')
+
+  # Cache results
+  local cache
+  cache=$(jq -n \
+    --arg query "$query" \
+    --arg source "$source" \
+    --arg media_type "$media_type" \
+    --arg page "$page" \
+    --arg timestamp "$(date -Iseconds)" \
+    --argjson results "$all_results" \
+    '{query: $query, source: $source, type: $media_type, page: ($page | tonumber), timestamp: $timestamp, results: $results}')
+
+  echo "$cache" > "$CACHE_FILE"
+
+  echo
+  display_results "$cache"
+  echo
+  echo -e "  ${DIM}Page ${page} · ${total_hits} total · Download: ${BOLD}assets download <#>${NC} ${DIM}[dest]${NC}"
+}
+
+cmd_download() {
+  local ref="" dest="." size="large"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --size)  size="$2"; shift 2 ;;
+      --small) size="small"; shift ;;
+      --medium) size="medium"; shift ;;
+      --large) size="large"; shift ;;
+      --help|-h) cmd_download_help; return ;;
+      -*)      echo -e "${RED}Unknown option: $1${NC}"; return 1 ;;
+      *)
+        if [[ -z "$ref" ]]; then
+          ref="$1"
+        else
+          dest="$1"
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  if [[ -z "$ref" ]]; then
+    echo -e "${RED}Usage: assets download <#|source:id> [destination] [--size small|medium|large]${NC}"
+    return 1
+  fi
+
+  local source="" id="" result=""
+
+  # Check if ref is a number (from last search) or source:id
+  if [[ "$ref" =~ ^[0-9]+$ ]]; then
+    # Look up from cache
+    if [[ ! -f "$CACHE_FILE" ]]; then
+      echo -e "${RED}No cached search results. Run 'assets search' first.${NC}"
+      return 1
+    fi
+    result=$(jq --argjson num "$ref" '.results[] | select(.num == $num)' "$CACHE_FILE")
+    if [[ -z "$result" ]]; then
+      echo -e "${RED}Result #${ref} not found in last search. Run 'assets search' to refresh.${NC}"
+      return 1
+    fi
+    source=$(echo "$result" | jq -r '.source')
+    id=$(echo "$result" | jq -r '.id')
+  elif [[ "$ref" =~ ^(px|pixabay):(.+)$ ]]; then
+    source="pixabay"
+    id="${BASH_REMATCH[2]}"
+  elif [[ "$ref" =~ ^(un|unsplash):(.+)$ ]]; then
+    source="unsplash"
+    id="${BASH_REMATCH[2]}"
+  else
+    echo -e "${RED}Invalid reference. Use a result number or source:id (e.g., px:12345, un:abc123)${NC}"
+    return 1
+  fi
+
+  # Get download URL
+  local url="" filename=""
+
+  if [[ -n "$result" ]]; then
+    url=$(echo "$result" | jq -r ".download_${size} // .download_large // .download_medium")
+    # Extract extension from URL (handle both ?query and bare URLs)
+    local ext=".jpg"
+    if [[ "$url" =~ \.([a-zA-Z0-9]{3,4})(\?|$) ]]; then
+      ext=".${BASH_REMATCH[1]}"
+    fi
+    filename="${source}_${id}_${size}${ext}"
+  else
+    # Direct source:id — need to fetch metadata
+    if [[ "$source" == "pixabay" ]]; then
+      local meta
+      meta=$(curl -sf "https://pixabay.com/api/?key=${PIXABAY_API_KEY}&id=${id}" 2>/dev/null)
+      if [[ -z "$meta" ]] || [[ $(echo "$meta" | jq '.totalHits // 0') -eq 0 ]]; then
+        echo -e "${RED}Pixabay asset ${id} not found.${NC}"
+        return 1
+      fi
+      url=$(echo "$meta" | jq -r ".hits[0].largeImageURL")
+      [[ "$size" == "medium" || "$size" == "small" ]] && url=$(echo "$meta" | jq -r '.hits[0].webformatURL')
+      filename="pixabay_${id}_${size}.jpg"
+    elif [[ "$source" == "unsplash" ]]; then
+      if [[ -z "${UNSPLASH_ACCESS_KEY:-}" ]]; then
+        echo -e "${RED}Unsplash API key not configured.${NC}"
+        return 1
+      fi
+      local meta
+      meta=$(curl -sf "https://api.unsplash.com/photos/${id}" \
+        -H "Authorization: Client-ID ${UNSPLASH_ACCESS_KEY}" 2>/dev/null)
+      if [[ -z "$meta" ]]; then
+        echo -e "${RED}Unsplash asset ${id} not found.${NC}"
+        return 1
+      fi
+      case "$size" in
+        small)  url=$(echo "$meta" | jq -r '.urls.small') ;;
+        medium) url=$(echo "$meta" | jq -r '.urls.regular') ;;
+        large)  url=$(echo "$meta" | jq -r '.urls.full') ;;
+      esac
+      filename="unsplash_${id}_${size}.jpg"
+      # Trigger download tracking (required by Unsplash API terms)
+      local dl_location
+      dl_location=$(echo "$meta" | jq -r '.links.download_location // empty')
+      if [[ -n "$dl_location" ]]; then
+        curl -sf "$dl_location" -H "Authorization: Client-ID ${UNSPLASH_ACCESS_KEY}" &>/dev/null || true
+      fi
+    fi
+  fi
+
+  if [[ -z "$url" || "$url" == "null" ]]; then
+    echo -e "${RED}Could not determine download URL.${NC}"
+    return 1
+  fi
+
+  # Handle Unsplash download tracking from cached results
+  if [[ "$source" == "unsplash" && -n "$result" ]]; then
+    local dl_trigger
+    dl_trigger=$(echo "$result" | jq -r '.download_trigger // empty')
+    if [[ -n "$dl_trigger" && -n "${UNSPLASH_ACCESS_KEY:-}" ]]; then
+      curl -sf "$dl_trigger" -H "Authorization: Client-ID ${UNSPLASH_ACCESS_KEY}" &>/dev/null || true
+    fi
+  fi
+
+  # Create destination directory if needed
+  mkdir -p "$dest"
+  local filepath="${dest}/${filename}"
+
+  echo -e "${BOLD}Downloading:${NC} ${source}:${id} (${size})"
+  echo -e "${DIM}  URL: ${url:0:80}...${NC}"
+  echo -e "${DIM}  To:  ${filepath}${NC}"
+
+  if curl -sf -L -o "$filepath" "$url"; then
+    local filesize
+    filesize=$(du -h "$filepath" | cut -f1)
+    echo -e "${GREEN}  Downloaded ${filesize} → ${filepath}${NC}"
+  else
+    echo -e "${RED}  Download failed.${NC}"
+    rm -f "$filepath"
+    return 1
+  fi
+}
+
+cmd_browse() {
+  if ! command -v fzf &>/dev/null; then
+    echo -e "${RED}Browse requires fzf. Install with: brew install fzf${NC}"
+    echo -e "${DIM}Use 'assets search' instead for non-interactive results.${NC}"
+    return 1
+  fi
+
+  local query="" source="all" media_type="photo" per_page=20
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --source|-s)   source="$2"; shift 2 ;;
+      --type|-t)     media_type="$2"; shift 2 ;;
+      --per-page|-n) per_page="$2"; shift 2 ;;
+      --video)       media_type="video"; shift ;;
+      -*)            shift ;;
+      *)             query="${query:+$query }$1"; shift ;;
+    esac
+  done
+
+  if [[ -z "$query" ]]; then
+    echo -e "${RED}Usage: assets browse <query> [options]${NC}"
+    return 1
+  fi
+
+  # Run search silently
+  cmd_search "$query" --source "$source" --type "$media_type" --per-page "$per_page" > /dev/null 2>&1
+
+  if [[ ! -f "$CACHE_FILE" ]]; then
+    echo -e "${RED}Search returned no results.${NC}"
+    return 1
+  fi
+
+  # Build fzf list
+  local selection
+  selection=$(jq -r '.results[] | "\(.num)\t\(.source)\t\(.id)\t\(.type)\t\(.width)x\(.height)\t\(.user)\t\(.tags)"' "$CACHE_FILE" | \
+    column -t -s $'\t' | \
+    fzf --header="Select asset (Enter to download, Esc to cancel)" \
+        --preview-window=hidden \
+        --height=40% \
+        --reverse)
+
+  if [[ -n "$selection" ]]; then
+    local num
+    num=$(echo "$selection" | awk '{print $1}')
+    echo
+    read -rp "Download to [.]: " dl_dest
+    dl_dest="${dl_dest:-.}"
+    cmd_download "$num" "$dl_dest"
+  fi
+}
+
+cmd_info() {
+  local ref="${1:-}"
+
+  if [[ -z "$ref" ]]; then
+    echo -e "${RED}Usage: assets info <#|source:id>${NC}"
+    return 1
+  fi
+
+  local result=""
+
+  if [[ "$ref" =~ ^[0-9]+$ ]]; then
+    if [[ ! -f "$CACHE_FILE" ]]; then
+      echo -e "${RED}No cached search results. Run 'assets search' first.${NC}"
+      return 1
+    fi
+    result=$(jq --argjson num "$ref" '.results[] | select(.num == $num)' "$CACHE_FILE")
+  elif [[ "$ref" =~ ^(px|pixabay):(.+)$ ]]; then
+    local id="${BASH_REMATCH[2]}"
+    local meta
+    meta=$(curl -sf "https://pixabay.com/api/?key=${PIXABAY_API_KEY}&id=${id}" 2>/dev/null)
+    result=$(echo "$meta" | jq '.hits[0] | {
+      source: "pixabay",
+      id: (.id | tostring),
+      type: (.type // "photo"),
+      width: .imageWidth,
+      height: .imageHeight,
+      tags: .tags,
+      preview: .previewURL,
+      download_large: .largeImageURL,
+      user: .user,
+      page_url: .pageURL
+    }')
+  elif [[ "$ref" =~ ^(un|unsplash):(.+)$ ]]; then
+    local id="${BASH_REMATCH[2]}"
+    local meta
+    meta=$(curl -sf "https://api.unsplash.com/photos/${id}" \
+      -H "Authorization: Client-ID ${UNSPLASH_ACCESS_KEY}" 2>/dev/null)
+    result=$(echo "$meta" | jq '{
+      source: "unsplash",
+      id: .id,
+      type: "photo",
+      width: .width,
+      height: .height,
+      tags: ([.tags[]?.title] | join(", ")),
+      preview: .urls.small,
+      download_large: .urls.full,
+      user: .user.name,
+      page_url: .links.html
+    }')
+  fi
+
+  if [[ -z "$result" || "$result" == "null" ]]; then
+    echo -e "${RED}Asset not found.${NC}"
+    return 1
+  fi
+
+  echo
+  echo -e "  ${BOLD}Source:${NC}     $(echo "$result" | jq -r '.source')"
+  echo -e "  ${BOLD}ID:${NC}        $(echo "$result" | jq -r '.id')"
+  echo -e "  ${BOLD}Type:${NC}      $(echo "$result" | jq -r '.type')"
+  echo -e "  ${BOLD}Size:${NC}      $(echo "$result" | jq -r '"\(.width)x\(.height)"')"
+  echo -e "  ${BOLD}User:${NC}      $(echo "$result" | jq -r '.user')"
+  echo -e "  ${BOLD}Tags:${NC}      $(echo "$result" | jq -r '.tags')"
+  echo -e "  ${BOLD}Page:${NC}      $(echo "$result" | jq -r '.page_url')"
+  echo -e "  ${BOLD}Preview:${NC}   $(echo "$result" | jq -r '.preview')"
+  echo
+}
+
+cmd_search_help() {
+  echo
+  echo -e "  ${BOLD}assets search${NC} <query> [options]"
+  echo
+  echo -e "  ${BOLD}Options:${NC}"
+  echo -e "    --source, -s   ${DIM}pixabay|unsplash|all (default: all)${NC}"
+  echo -e "    --type, -t     ${DIM}photo|video|illustration|vector${NC}"
+  echo -e "    --video        ${DIM}Shorthand for --type video${NC}"
+  echo -e "    --orientation  ${DIM}horizontal|vertical${NC}"
+  echo -e "    --landscape    ${DIM}Shorthand for horizontal orientation${NC}"
+  echo -e "    --portrait     ${DIM}Shorthand for vertical orientation${NC}"
+  echo -e "    --page, -p     ${DIM}Page number (default: 1)${NC}"
+  echo -e "    --per-page, -n ${DIM}Results per page (default: 10)${NC}"
+  echo
+  echo -e "  ${BOLD}Examples:${NC}"
+  echo -e "    assets search mountain landscape"
+  echo -e "    assets search \"kids painting\" --source pixabay --landscape"
+  echo -e "    assets search ocean --video --per-page 20"
+  echo -e "    assets search logo --type vector --page 2"
+  echo
+}
+
+cmd_download_help() {
+  echo
+  echo -e "  ${BOLD}assets download${NC} <#|source:id> [destination] [options]"
+  echo
+  echo -e "  ${BOLD}Options:${NC}"
+  echo -e "    --size     ${DIM}small|medium|large (default: large)${NC}"
+  echo -e "    --small    ${DIM}Shorthand for --size small${NC}"
+  echo -e "    --medium   ${DIM}Shorthand for --size medium${NC}"
+  echo -e "    --large    ${DIM}Shorthand for --size large${NC}"
+  echo
+  echo -e "  ${BOLD}Examples:${NC}"
+  echo -e "    assets download 3                    ${DIM}# Download result #3 to current dir${NC}"
+  echo -e "    assets download 3 ./images/          ${DIM}# Download to specific directory${NC}"
+  echo -e "    assets download px:12345 --small      ${DIM}# Download specific Pixabay asset${NC}"
+  echo -e "    assets download un:abc123 ./assets/   ${DIM}# Download specific Unsplash asset${NC}"
+  echo
+}
+
+cmd_help() {
+  echo
+  echo -e "  ${BOLD}assets${NC} — Search and download free assets from Pixabay & Unsplash"
+  echo
+  echo -e "  ${BOLD}Commands:${NC}"
+  echo -e "    search   <query>  ${DIM}Search for assets across sources${NC}"
+  echo -e "    download <ref>    ${DIM}Download an asset by # or source:id${NC}"
+  echo -e "    browse   <query>  ${DIM}Interactive search with fzf${NC}"
+  echo -e "    info     <ref>    ${DIM}Show details about an asset${NC}"
+  echo -e "    sources           ${DIM}Show configured API sources${NC}"
+  echo -e "    help              ${DIM}Show this help message${NC}"
+  echo
+  echo -e "  ${BOLD}Quick start:${NC}"
+  echo -e "    assets search \"mountain landscape\""
+  echo -e "    assets download 3 ./images/"
+  echo
+  echo -e "  Run ${CYAN}assets <command> --help${NC} for command-specific options."
+  echo
+}
+
+cmd_sources() {
+  echo
+  echo -e "  ${BOLD}Configured Sources:${NC}"
+  echo
+  if [[ -n "${PIXABAY_API_KEY:-}" ]]; then
+    echo -e "  ${GREEN}●${NC} Pixabay     ${DIM}API key configured${NC}"
+  else
+    echo -e "  ${RED}○${NC} Pixabay     ${DIM}No API key — add PIXABAY_API_KEY to ${ENV_FILE}${NC}"
+  fi
+  if [[ -n "${UNSPLASH_ACCESS_KEY:-}" ]]; then
+    echo -e "  ${GREEN}●${NC} Unsplash    ${DIM}API key configured${NC}"
+  else
+    echo -e "  ${RED}○${NC} Unsplash    ${DIM}No API key — add UNSPLASH_ACCESS_KEY to ${ENV_FILE}${NC}"
+    echo -e "              ${DIM}Register at: https://unsplash.com/developers${NC}"
+  fi
+  echo
+}
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+main() {
+  check_deps
+  load_env
+  ensure_cache_dir
+
+  local cmd="${1:-help}"
+  shift || true
+
+  case "$cmd" in
+    search|s)    cmd_search "$@" ;;
+    download|dl) cmd_download "$@" ;;
+    browse|b)    cmd_browse "$@" ;;
+    info|i)      cmd_info "$@" ;;
+    sources)     cmd_sources ;;
+    help|--help|-h) cmd_help ;;
+    *)
+      echo -e "${RED}Unknown command: ${cmd}${NC}"
+      cmd_help
+      return 1
+      ;;
+  esac
+}
+
+main "$@"
